@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import random
 import re
+import stat
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -113,6 +117,49 @@ def _answer_key(record: AnswerRecord) -> str:
     return record.question_id or f"{record.example_idx}:{record.question}"
 
 
+def _restore_hypotheses(path: Path, answers: list[AnswerRecord]) -> None:
+    """Recover an interrupted export, refusing to overwrite conflicting rows."""
+    rows = path.read_bytes().splitlines(keepends=True) if path.exists() else []
+    expected = [hypothesis_record(answer) for answer in answers]
+    for index, row in enumerate(rows):
+        conflict = f"{path}:{index + 1} conflicts with answers.jsonl"
+        if index >= len(expected):
+            raise ValueError(conflict)
+        try:
+            actual = json.loads(row)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # A crash can split even a UTF-8 character in the final append.
+            encoded = json.dumps(expected[index], ensure_ascii=False).encode("utf-8")
+            if index == len(rows) - 1 and encoded.startswith(row):
+                rows = rows[:-1]
+                break
+            raise ValueError(conflict) from exc
+        if actual != expected[index]:
+            raise ValueError(conflict)
+
+    if len(rows) == len(expected) and (not rows or rows[-1].endswith(b"\n")):
+        return
+
+    # Preserve completed rows and restore a missing separator before appending.
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    staging = Path(temporary.name)
+    try:
+        with temporary:
+            temporary.writelines(rows)
+            if rows and not rows[-1].endswith(b"\n"):
+                temporary.write(b"\n")
+            for record in expected[len(rows) :]:
+                line = json.dumps(record, ensure_ascii=False) + os.linesep
+                temporary.write(line.encode("utf-8"))
+            if path.exists():
+                staging.chmod(stat.S_IMODE(path.stat().st_mode))
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        staging.replace(path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
 def _prepare_run(
     *,
     run_name: str,
@@ -148,15 +195,9 @@ def _prepare_run(
         )
         metadata.save(metadata_path)
     answers_path = out_dir / "answers.jsonl"
-    completed = (
-        {_answer_key(row) for row in read_jsonl(answers_path, AnswerRecord)}
-        if answers_path.exists()
-        else set()
-    )
-    hypotheses_path = out_dir / "hypotheses.jsonl"
-    if answers_path.exists() and not hypotheses_path.exists():
-        for row in read_jsonl(answers_path, AnswerRecord):
-            append_jsonl(hypotheses_path, hypothesis_record(row))
+    answers = read_jsonl(answers_path, AnswerRecord) if answers_path.exists() else []
+    _restore_hypotheses(out_dir / "hypotheses.jsonl", answers)
+    completed = {_answer_key(row) for row in answers}
     return out_dir, metadata, completed
 
 

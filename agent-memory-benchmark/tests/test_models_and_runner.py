@@ -162,9 +162,105 @@ def _examples() -> list[DatasetExample]:
     ]
 
 
-@pytest.mark.asyncio
-async def test_v1_runner_resumes_and_skips_completed_questions(
+def _resume_export(root: Path) -> None:
+    runner._prepare_run(
+        run_name="run",
+        results_root=root,
+        benchmark="longmemeval-v1",
+        provider="fake",
+        benchmark_config={},
+        provider_params={},
+    )
+
+
+def test_resume_export_preserves_equivalent_rows(tmp_path: Path) -> None:
+    run = tmp_path / "run"
+    append_jsonl(run / "answers.jsonl", _answer())
+    export = run / "hypotheses.jsonl"
+    # Whitespace, field order and Windows line endings are not data loss.
+    original = b'{"hypothesis":"At home","question_id":"q-2"}\r\n'
+    export.write_bytes(original)
+    before = export.stat()
+    _resume_export(tmp_path)
+    assert export.read_bytes() == original
+    assert export.stat().st_ino == before.st_ino
+
+
+@pytest.mark.parametrize("case", ["changed", "extra", "empty_answers", "corrupt"])
+def test_resume_export_rejects_conflicts_without_replacing_data(
+    tmp_path: Path, case: str
+) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    answers = run / "answers.jsonl"
+    if case == "empty_answers":
+        answers.touch()
+    else:
+        append_jsonl(answers, _answer())
+    export = run / "hypotheses.jsonl"
+    append_jsonl(export, {"question_id": "q-2", "hypothesis": "At home"})
+    if case == "changed":
+        export.write_bytes(export.read_bytes().replace(b"At home", b"redacted"))
+    elif case == "extra":
+        append_jsonl(export, {"question_id": "q-3", "hypothesis": "another"})
+    elif case == "corrupt":
+        export.write_bytes(b'{"unexpected":')
+    before = export.read_bytes()
+    with pytest.raises(ValueError, match="hypotheses.jsonl"):
+        _resume_export(tmp_path)
+    assert export.read_bytes() == before
+
+
+def test_resume_export_repairs_split_utf8_and_preserves_permissions(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    append_jsonl(run / "answers.jsonl", _answer(predicted_answer="茶"))
+    export = run / "hypotheses.jsonl"
+    append_jsonl(export, {"question_id": "q-2", "hypothesis": "茶"})
+    complete = export.read_bytes()
+    export.write_bytes(complete[: complete.index("茶".encode()) + 1])
+    export.chmod(0o600)
+    mode = export.stat().st_mode
+    unrelated = run / "hypotheses.jsonl.tmp"
+    unrelated.write_bytes(b"unrelated")
+    _resume_export(tmp_path)
+    assert export.read_bytes() == complete
+    assert export.stat().st_mode == mode
+    assert unrelated.read_bytes() == b"unrelated"
+
+
+def test_resume_export_preserves_original_on_replace_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = tmp_path / "run"
+    append_jsonl(run / "answers.jsonl", _answer())
+    export = run / "hypotheses.jsonl"
+    export.write_bytes(b'{"question_id":')
+    replace = Path.replace
+
+    def interrupt(path: Path, target: Path) -> Path:
+        if target == export:
+            raise OSError("interrupted repair")
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", interrupt)
+    with pytest.raises(OSError, match="interrupted repair"):
+        _resume_export(tmp_path)
+    assert export.read_bytes() == b'{"question_id":'
+    assert {p.name for p in run.iterdir()} == {
+        "answers.jsonl",
+        "hypotheses.jsonl",
+        "metadata.json",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "export", ["intact", "missing", "one_behind", "truncated", "no_separator"]
+)
+async def test_v1_runner_resumes_and_skips_completed_questions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, export: str
 ) -> None:
     class FakeAdapter:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -190,6 +286,16 @@ async def test_v1_runner_resumes_and_skips_completed_questions(
     }
     out_dir = await runner.run_longmemeval_v1(**kwargs)
     first_records = read_jsonl(out_dir / "answers.jsonl", AnswerRecord)
+    path = out_dir / "hypotheses.jsonl"
+    if export == "missing":
+        path.unlink()
+    elif export == "one_behind":
+        # Interrupted after the second answer but before its hypothesis.
+        path.write_bytes(path.read_bytes().splitlines(keepends=True)[0])
+    elif export == "no_separator":
+        path.write_bytes(path.read_bytes().splitlines()[0])
+    elif export == "truncated":
+        path.write_bytes(path.read_bytes()[:-4])
     await runner.run_longmemeval_v1(**kwargs)
     resumed_records = read_jsonl(out_dir / "answers.jsonl", AnswerRecord)
 
