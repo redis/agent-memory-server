@@ -211,6 +211,8 @@ class NumFilter(BaseModel):
             raise ValueError("between and lt cannot both be set")
         if self.between is not None and self.gte is not None:
             raise ValueError("between and gte cannot both be set")
+        if self.between is not None and self.lte is not None:
+            raise ValueError("between and lte cannot both be set")
         return self
 
     def to_filter(self) -> FilterExpression:
@@ -260,6 +262,8 @@ class DateTimeFilter(BaseModel):
             raise ValueError("between and lt cannot both be set")
         if self.between is not None and self.gte is not None:
             raise ValueError("between and gte cannot both be set")
+        if self.between is not None and self.lte is not None:
+            raise ValueError("between and lte cannot both be set")
         return self
 
     def to_filter(self) -> FilterExpression:
