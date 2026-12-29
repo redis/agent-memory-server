@@ -184,7 +184,8 @@ async def judge_experiment(
         )
     done = {_key(row) for row in judgments}
     pending = [record for record in answers if _key(record) not in done]
-    client = AsyncOpenAI(base_url=base_url) if base_url else AsyncOpenAI()
+    if pending:
+        client = AsyncOpenAI(base_url=base_url) if base_url else AsyncOpenAI()
     semaphore = asyncio.Semaphore(concurrency)
     write_lock = asyncio.Lock()
 

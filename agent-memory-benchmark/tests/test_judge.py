@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -144,6 +145,24 @@ def test_judge_prompt_keeps_braces_in_answers() -> None:
     )
     assert '{"ok": true}' in prompt
     assert "{}" in prompt
+
+
+@pytest.mark.asyncio
+async def test_judge_reuses_completed_selection_without_client(tmp_path: Path) -> None:
+    answer = _answer("q1", "temporal-reasoning")
+    append_jsonl(tmp_path / "answers.jsonl", answer)
+    append_jsonl(tmp_path / "answers.jsonl", _answer("q2", "static", example_idx=1))
+    append_jsonl(tmp_path / "judgments.jsonl", _judgment(answer, 1))
+
+    with patch("agent_memory_benchmark.benchmark.judge.AsyncOpenAI") as client:
+        metrics = await judge_experiment(
+            experiment=str(tmp_path), results_root=tmp_path, model="fake-judge", limit=1
+        )
+
+    client.assert_not_called()
+    assert metrics["requested"] == metrics["judged"] == 1
+    assert metrics["overall"] == {"count": 1, "accuracy": 1.0}
+    assert (tmp_path / "metrics.json").is_file()
 
 
 @pytest.mark.asyncio
